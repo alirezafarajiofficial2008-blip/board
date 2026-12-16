@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>🔒</title>
+<style>
+  :root{color-scheme:light dark;--bg:light-dark(#f4f5f7,#0f1216);--card:light-dark(#fff,#181c22);--ink:light-dark(#14171c,#e8eaed);--mut:light-dark(#5b6470,#9aa3ad);--acc:#2f6fed;--bad:#d64545}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif}
+  form{background:var(--card);padding:28px;border-radius:14px;width:min(380px,92vw);box-shadow:0 6px 30px rgb(0 0 0/.08)}
+  h1{font-size:20px;margin:0 0 6px}
+  p{margin:0 0 16px;color:var(--mut);font-size:14px}
+  input[type=password]{width:100%;font-size:16px;padding:12px;border-radius:10px;border:1px solid var(--mut);background:transparent;color:var(--ink);direction:ltr}
+  label{display:flex;gap:8px;align-items:center;margin:12px 0;font-size:14px;color:var(--mut)}
+  button{width:100%;min-height:46px;font-size:16px;border:0;border-radius:10px;background:var(--acc);color:#fff;cursor:pointer}
+  button:disabled{opacity:.6}
+  #msg{min-height:22px;margin-top:10px;font-size:14px}
+  .bad{color:var(--bad)}
+</style>
+</head>
+<body>
+<form id="f" autocomplete="on">
+  <h1>🔒 قفل است</h1>
+  <p>Locked. Enter the password.</p>
+  <input id="pw" type="password" autocomplete="current-password" aria-label="Password" required autofocus>
+  <label><input id="rem" type="checkbox"> این دستگاه را به خاطر بسپار / remember this device</label>
+  <button id="go">باز کن / Unlock</button>
+  <div id="msg" role="status"></div>
+</form>
+<script>
+{
+  const ITER = 600000, KEYSTORE = "board-key";
+  const $ = id => document.getElementById(id);
+  const b64 = { enc: u => btoa(String.fromCharCode(...new Uint8Array(u))), dec: s => Uint8Array.from(atob(s), c => c.charCodeAt(0)) };
+  let rawKey = null, files = null, fetchedAt = 0;
+
+  async function download() {
+    const r = await fetch("data.bin?" + Date.now(), {cache: "no-store"});
+    if (!r.ok) throw new Error("data.bin " + r.status);
+    return new Uint8Array(await r.arrayBuffer());
+  }
+  async function deriveKey(pw, salt) {
+    const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveBits"]);
+    return crypto.subtle.deriveBits({name: "PBKDF2", hash: "SHA-256", salt, iterations: ITER}, base, 256);
+  }
+  async function open(blob, keyBits) {
+    const key = await crypto.subtle.importKey("raw", keyBits, "AES-GCM", false, ["decrypt"]);
+    const plain = await crypto.subtle.decrypt({name: "AES-GCM", iv: blob.slice(16, 28)}, key, blob.slice(28));
+    const text = await new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+    return JSON.parse(text).files;
+  }
+  // The salt stays the same from build to build (it only changes with a new password), so a remembered key keeps working.
+  // Only the derived key is remembered, and only when the box is ticked; the password itself is never stored.
+  async function unlock(blob, pw) {
+    const salt = blob.slice(0, 16), saltId = b64.enc(salt);
+    if (pw == null) {
+      let saved = null; try { saved = JSON.parse(localStorage.getItem(KEYSTORE) || "null"); } catch (e) {}
+      if (!saved || saved.salt !== saltId) return null;
+      rawKey = b64.dec(saved.key).buffer;
+    } else rawKey = await deriveKey(pw, salt);
+    return open(blob, rawKey);
+  }
+  function remember(blob) {
+    try { if ($("rem").checked) localStorage.setItem(KEYSTORE, JSON.stringify({salt: b64.enc(blob.slice(0, 16)), key: b64.enc(rawKey)})); } catch (e) {}
+  }
+  async function refresh() {  // the dashboard asks for data every few minutes: fetch the newest encrypted file and open it with the same key
+    if (Date.now() - fetchedAt < 60000) return;
+    fetchedAt = Date.now();
+    files = await open(await download(), rawKey);
+  }
+  window.__boardFetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    const path = url.split("?")[0].replace(/^\.\//, "");
+    if (path.startsWith("data/")) {
+      await refresh().catch(() => {});
+      if (path in files) return new Response(files[path], {status: 200, headers: {"Content-Type": path.endsWith(".json") ? "application/json" : "text/plain"}});
+      return new Response("", {status: 404});
+    }
+    return fetch(input, init);
+  };
+  function start(f) {
+    files = f; fetchedAt = Date.now();
+    // The dashboard runs in a same-origin frame; its data requests are answered from the decrypted bundle.
+    const html = f["index.html"].replace(/<head>/i, '<head><script>window.fetch=(i,o)=>parent.__boardFetch(i,o);<\/script>');
+    const fr = document.createElement("iframe");
+    fr.setAttribute("style", "position:fixed;inset:0;width:100%;height:100%;border:0");
+    fr.setAttribute("title", "Radar");
+    fr.srcdoc = html;
+    document.body.replaceChildren(fr);
+    document.title = "Radar";
+  }
+  (async () => {
+    try {
+      const blob = await download();
+      const f = await unlock(blob, null).catch(() => null);
+      if (f) return start(f);
+      $("f").addEventListener("submit", async ev => {
+        ev.preventDefault();
+        $("go").disabled = true; $("msg").className = ""; $("msg").textContent = "…";
+        try { const f2 = await unlock(blob, $("pw").value); remember(blob); start(f2); }
+        catch (e) { $("msg").className = "bad"; $("msg").textContent = "رمز اشتباه است / Wrong password"; $("go").disabled = false; }
+      });
+    } catch (e) { $("msg").className = "bad"; $("msg").textContent = "Could not load: " + e.message; }
+  })();
+}
+</script>
+</body>
+</html>
